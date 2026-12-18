@@ -1,0 +1,70 @@
+﻿const c=require('crypto'),fs=require('fs'),assert=require('assert')
+const hash=b=>c.createHash('sha256').update(b).digest('hex')
+const dirs=new Set('left right front back front-left front-right back-left back-right'.split(' '))
+const int=(n,a,b)=>Number.isInteger(n)&&n>=a&&n<=b
+function check(body,key){
+ assert(body.length<60000 && /^HH1:[A-Za-z0-9+/=]+$/.test(body))
+ const b=Buffer.from(body.slice(4),'base64'),secret=c.privateDecrypt(key,b.subarray(0,384))
+ assert(secret.length===64 && c.timingSafeEqual(b.subarray(-32),c.createHmac('sha256',secret.subarray(32)).update(b.subarray(0,-32)).digest()))
+ const d=c.createDecipheriv('aes-256-cbc',secret.subarray(0,32),b.subarray(384,400))
+ const {name,items}=JSON.parse(Buffer.concat([d.update(b.subarray(400,-32)),d.final()]).toString())
+ assert(typeof name==='string' && /^[가-힣A-Za-z][가-힣A-Za-z0-9 _-]{0,23}$/.test(name) && name===name.trim() && !/\d{3}|전화|주소|카톡|연락처|계좌|비번|password/i.test(name))
+ assert(Array.isArray(items)&&int(items.length,1,8))
+ const seen=new Set(),ids=[]
+ const out=items.map(({dir,w,h,f,p,rgb})=>{
+  assert(dirs.has(dir)&&!seen.has(dir));seen.add(dir)
+  assert(int(w,20,120)&&int(h,24,130)&&int(f,400,10000))
+  assert(typeof rgb==='string'&&rgb.length===2688)
+  const raw=Buffer.from(rgb,'base64')
+  assert(raw.length===2016&&raw.toString('base64')===rgb)
+  const colors=new Set()
+  for(let i=0;i<raw.length;i+=3)colors.add(raw.readUIntBE(i,3))
+  assert(colors.size>=24)
+  const id=hash(raw);assert(!ids.includes(id));ids.push(id)
+  assert(Array.isArray(p)&&int(p.length,48,126)&&p.length%3===0)
+  let prev=-1
+  for(let i=0;i<p.length;i+=3){
+   const x=Array.from({length:6},(_,k)=>Math.floor((2*k+1)*w/12)-Math.floor(w/2)).indexOf(p[i])
+   const y=Array.from({length:7},(_,k)=>Math.floor((2*k+1)*h/14)-Math.floor(h/2)).indexOf(p[i+1])
+   assert(x>=0&&y>=0&&y*6+x>prev&&int(p[i+2],0,16777215));prev=y*6+x
+  }
+  return {dir,w,h,f,p,rgb}
+ })
+ return {name,items:out,ids:ids.sort()}
+}
+async function api(path,method='GET',body){
+ const r=await fetch('https://api.github.com/repos/'+process.env.GITHUB_REPOSITORY+'/'+path,{method,headers:{Authorization:'Bearer '+process.env.GH_TOKEN,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})
+ if(!r.ok)throw Error('GitHub '+r.status)
+ return r.json()
+}
+async function run(){
+ const key=c.createPrivateKey(process.env.REVIEW_KEY)
+ const probe=c.publicEncrypt(key,Buffer.alloc(64,1))
+ assert(c.privateDecrypt(key,probe).equals(Buffer.alloc(64,1)))
+ console.log('Review key ready')
+ const list=(await api('issues?state=open&per_page=100')).filter(i=>!i.pull_request&&i.title==='HuntHelper appearance v1')
+ const put=(path,data,sha)=>api('contents/'+path,'PUT',{message:'Publish approved appearance data',content:Buffer.from(data).toString('base64'),sha})
+ for(const issue of list.reverse()){
+  let v
+  try{v=check((issue.body||'').trim(),key)}catch{}
+  let result='검수 보류 · 형식, 이름, 크기 또는 방향별 중복을 확인하세요.'
+  if(v){
+   const index=await api('contents/catalog.json')
+   const rows=JSON.parse(Buffer.from(index.content,'base64'))
+   const id=hash(v.ids.join(''))
+   if(rows.some(r=>r.id===id))result='이미 등록된 외형입니다.'
+   else if(rows.length<2500){
+    const data=JSON.stringify({name:v.name,items:v.items})
+    const file=hash(data)
+    if(!fs.existsSync('samples/'+file+'.json'))await put('samples/'+file+'.json',data)
+    rows.push({name:v.name,id,file,count:v.items.length})
+    await put('catalog.json',JSON.stringify(rows),index.sha)
+    result='자동 규격 검수 통과 · 공용 자료실에 등록했습니다.'
+   }
+  }
+  await api('issues/'+issue.number+'/comments','POST',{body:result})
+  await api('issues/'+issue.number,'PATCH',{state:'closed'})
+ }
+}
+module.exports=check
+if(require.main===module)run().catch(e=>{console.error('Review failed',e.status||e.code||'request');process.exitCode=1})
