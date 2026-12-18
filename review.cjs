@@ -37,6 +37,28 @@ async function api(path,method='GET',body){
  if(!r.ok)throw Error('GitHub '+r.status)
  return r.json()
 }
+async function bounded(url,limit){
+ const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(10000)})
+ if(!r.ok)throw Error('relay '+r.status)
+ const chunks=[];let n=0
+ for await(const b of r.body){n+=b.length;assert(n<=limit);chunks.push(b)}
+ return Buffer.concat(chunks).toString('utf8')
+}
+async function inbox(){
+ const lines=await bounded('https://ntfy.sh/hh-looks-7e38f661a48446a7a4b36dc451b7acbf/json?poll=1&since=3h',2000000)
+ const requests=[]
+ for(const line of lines.split('\n').filter(Boolean).slice(-100)){
+  const m=JSON.parse(line),a=m.attachment
+  if(!a||m.event!=='message'||a.name!=='appearance.hh1'||a.expires<Date.now()/1000||!int(a.size,500,60000)||!/^https:\/\/ntfy\.sh\/file\/[a-zA-Z0-9_-]{6,64}(?:\.[a-zA-Z0-9]{1,8})?$/.test(a.url))continue
+  try{
+   const body=await bounded(a.url,60000)
+   if(body.length===a.size)requests.push({body,relay:true})
+  }catch{console.warn('Attachment unavailable')}
+ }
+ console.log('Relay attachments:',requests.length)
+ return requests
+}
+
 async function run(){
  const key=c.createPrivateKey(process.env.REVIEW_KEY)
  const probe=c.publicEncrypt(key,Buffer.alloc(64,1))
@@ -48,13 +70,16 @@ async function run(){
  console.log('PASS synthetic client roundtrip and tamper detection')
  const list=(await api('issues?state=open&per_page=100')).filter(i=>!i.pull_request&&i.title==='HuntHelper appearance v1')
  const put=(path,data,sha)=>api('contents/'+path,'PUT',{message:'Publish approved appearance data',content:Buffer.from(data).toString('base64'),sha})
+ if(process.env.GITHUB_EVENT_NAME!=='issues')list.push(...await inbox())
+ const index=await api('contents/catalog.json')
+ const rows=JSON.parse(Buffer.from(index.content,'base64'))
  for(const issue of list.reverse()){
   let v
   try{v=check((issue.body||'').trim(),key)}catch{}
   let result='검수 보류 · 형식, 이름, 크기 또는 방향별 중복을 확인하세요.'
   if(v){
-   const index=await api('contents/catalog.json')
-   const rows=JSON.parse(Buffer.from(index.content,'base64'))
+
+
    const id=hash(v.ids.join(''))
    if(v.name==='Synthetic'||rows.some(r=>r.id===id))result='이미 등록된 외형입니다.'
    else if(rows.length<2500){
@@ -62,10 +87,11 @@ async function run(){
     const file=hash(data)
     if(!fs.existsSync('samples/'+file+'.json'))await put('samples/'+file+'.json',data)
     rows.push({name:v.name,id,file,count:v.items.length})
-    await put('catalog.json',JSON.stringify(rows),index.sha)
+    index.sha=(await put('catalog.json',JSON.stringify(rows),index.sha)).content.sha
     result='자동 규격 검수 통과 · 공용 자료실에 등록했습니다.'
    }
   }
+  if(issue.relay){console.log(v?'Verified relay submission':'Invalid relay submission');continue}
   await api('issues/'+issue.number+'/comments','POST',{body:result})
   await api('issues/'+issue.number,'PATCH',{state:'closed'})
  }
