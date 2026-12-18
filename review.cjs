@@ -1,4 +1,4 @@
-﻿const c=require('crypto'),fs=require('fs'),assert=require('assert')
+const c=require('crypto'),fs=require('fs'),assert=require('assert')
 const hash=b=>c.createHash('sha256').update(b).digest('hex')
 const dirs=new Set('left right front back front-left front-right back-left back-right'.split(' '))
 const int=(n,a,b)=>Number.isInteger(n)&&n>=a&&n<=b
@@ -41,7 +41,11 @@ async function run(){
  const key=c.createPrivateKey(process.env.REVIEW_KEY)
  const probe=c.publicEncrypt(key,Buffer.alloc(64,1))
  assert(c.privateDecrypt(key,probe).equals(Buffer.alloc(64,1)))
- console.log('Review key ready')
+ const test=fs.readFileSync('review-test.txt','utf8').trim()
+ const demo=check(test,key)
+ assert(demo.name==='Synthetic'&&demo.items.length===1)
+ assert.throws(()=>check(test.slice(0,-6)+'AAAAAA',key))
+ console.log('PASS synthetic client roundtrip and tamper detection')
  const list=(await api('issues?state=open&per_page=100')).filter(i=>!i.pull_request&&i.title==='HuntHelper appearance v1')
  const put=(path,data,sha)=>api('contents/'+path,'PUT',{message:'Publish approved appearance data',content:Buffer.from(data).toString('base64'),sha})
  for(const issue of list.reverse()){
@@ -52,7 +56,7 @@ async function run(){
    const index=await api('contents/catalog.json')
    const rows=JSON.parse(Buffer.from(index.content,'base64'))
    const id=hash(v.ids.join(''))
-   if(rows.some(r=>r.id===id))result='이미 등록된 외형입니다.'
+   if(v.name==='Synthetic'||rows.some(r=>r.id===id))result='이미 등록된 외형입니다.'
    else if(rows.length<2500){
     const data=JSON.stringify({name:v.name,items:v.items})
     const file=hash(data)
