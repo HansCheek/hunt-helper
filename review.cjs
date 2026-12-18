@@ -7,7 +7,7 @@ function check(body,key){
  const b=Buffer.from(body.slice(4),'base64'),secret=c.privateDecrypt(key,b.subarray(0,384))
  assert(secret.length===64 && c.timingSafeEqual(b.subarray(-32),c.createHmac('sha256',secret.subarray(32)).update(b.subarray(0,-32)).digest()))
  const d=c.createDecipheriv('aes-256-cbc',secret.subarray(0,32),b.subarray(384,400))
- const {name,items}=JSON.parse(Buffer.concat([d.update(b.subarray(400,-32)),d.final()]).toString())
+ const {name,items,battleId}=JSON.parse(Buffer.concat([d.update(b.subarray(400,-32)),d.final()]).toString())
  assert(typeof name==='string' && /^[가-힣A-Za-z][가-힣A-Za-z0-9 _-]{0,23}$/.test(name) && name===name.trim() && !/\d{3}|전화|주소|카톡|연락처|계좌|비번|password/i.test(name))
  assert(Array.isArray(items)&&int(items.length,1,8))
  const seen=new Set(),ids=[]
@@ -30,7 +30,7 @@ function check(body,key){
   }
   return {dir,w,h,f,p,rgb}
  })
- return {name,items:out,ids:ids.sort()}
+ return {name,items:out,ids:ids.sort(),battleId}
 }
 async function api(path,method='GET',body){
  const r=await fetch('https://api.github.com/repos/'+process.env.GITHUB_REPOSITORY+'/'+path,{method,headers:{Authorization:'Bearer '+process.env.GH_TOKEN,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})
@@ -82,6 +82,10 @@ async function run(){
 
    const id=hash(v.ids.join(''))
    if(v.name==='Synthetic'||rows.some(r=>r.id===id))result='이미 등록된 외형입니다.'
+   else if(v.battleId!==id){
+    result='검수 보류 · v0.3.94 이상에서 해당 외형으로 전투에 한 번 진입한 뒤 다시 등록하세요.'
+    console.log('Missing matching battle confirmation')
+   }
    else if(rows.length<2500){
     const data=JSON.stringify({name:v.name,items:v.items})
     const file=hash(data)
