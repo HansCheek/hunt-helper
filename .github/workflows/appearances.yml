@@ -1,0 +1,24 @@
+name: Review appearance submissions
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+permissions:
+  contents: write
+  issues: write
+concurrency:
+  group: appearance-catalog
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.event_name == 'workflow_dispatch' || github.event.issue.title == 'HuntHelper appearance v1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: node review.cjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_KEY: ${{ secrets.APPEARANCE_KEY }}
