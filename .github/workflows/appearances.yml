@@ -2,6 +2,8 @@ name: Review appearance submissions
 on:
   issues:
     types: [opened]
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
   workflow_dispatch:
 permissions:
   contents: write
@@ -11,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   review:
-    if: github.event_name == 'workflow_dispatch' || github.event.issue.title == 'HuntHelper appearance v1'
+    if: github.event_name != 'issues' || github.event.issue.title == 'HuntHelper appearance v1'
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
