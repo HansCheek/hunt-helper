@@ -3,16 +3,16 @@ const hash=b=>c.createHash('sha256').update(b).digest('hex')
 const dirs=new Set('left right front back front-left front-right back-left back-right'.split(' '))
 const int=(n,a,b)=>Number.isInteger(n)&&n>=a&&n<=b
 function check(body,key){
- assert(body.length<60000 && /^HH1:[A-Za-z0-9+/=]+$/.test(body))
+ assert(body.length<96000 && /^HH1:[A-Za-z0-9+/=]+$/.test(body))
  const b=Buffer.from(body.slice(4),'base64'),secret=c.privateDecrypt(key,b.subarray(0,384))
  assert(secret.length===64 && c.timingSafeEqual(b.subarray(-32),c.createHmac('sha256',secret.subarray(32)).update(b.subarray(0,-32)).digest()))
  const d=c.createDecipheriv('aes-256-cbc',secret.subarray(0,32),b.subarray(384,400))
  const {name,items,battleId}=JSON.parse(Buffer.concat([d.update(b.subarray(400,-32)),d.final()]).toString())
  assert(typeof name==='string' && /^[가-힣A-Za-z][가-힣A-Za-z0-9 _-]{0,23}$/.test(name) && name===name.trim() && !/\d{3}|전화|주소|카톡|연락처|계좌|비번|password/i.test(name))
- assert(Array.isArray(items)&&int(items.length,1,8))
+ assert(Array.isArray(items)&&int(items.length,1,16))
  const seen=new Set(),ids=[]
  const out=items.map(({dir,w,h,f,p,rgb})=>{
-  assert(dirs.has(dir)&&!seen.has(dir));seen.add(dir)
+  assert(dirs.has(dir)&&!seen.has(dir+"#2"));seen.add(seen.has(dir)?dir+"#2":dir)
   assert(int(w,20,120)&&int(h,24,130)&&int(f,400,10000))
   assert(typeof rgb==='string'&&rgb.length===2688)
   const raw=Buffer.from(rgb,'base64')
@@ -49,9 +49,9 @@ async function inbox(){
  const requests=[]
  for(const line of lines.split('\n').filter(Boolean).slice(-100)){
   const m=JSON.parse(line),a=m.attachment
-  if(!a||m.event!=='message'||a.name!=='appearance.hh1'||a.expires<Date.now()/1000||!int(a.size,500,60000)||!/^https:\/\/ntfy\.sh\/file\/[a-zA-Z0-9_-]{6,64}(?:\.[a-zA-Z0-9]{1,8})?$/.test(a.url))continue
+  if(!a||m.event!=='message'||a.name!=='appearance.hh1'||a.expires<Date.now()/1000||!int(a.size,500,96000)||!/^https:\/\/ntfy\.sh\/file\/[a-zA-Z0-9_-]{6,64}(?:\.[a-zA-Z0-9]{1,8})?$/.test(a.url))continue
   try{
-   const body=await bounded(a.url,60000)
+   const body=await bounded(a.url,96000)
    if(body.length===a.size)requests.push({body,relay:true})
   }catch{console.warn('Attachment unavailable')}
  }
@@ -72,6 +72,8 @@ async function run(){
  const put=(path,data,sha)=>api('contents/'+path,'PUT',{message:'Publish approved appearance data',content:Buffer.from(data).toString('base64'),sha})
  if(process.env.GITHUB_EVENT_NAME!=='issues')list.push(...await inbox())
  const index=await api('contents/catalog.json')
+ const extra=await api('contents/variants.json')
+ const variants=JSON.parse(Buffer.from(extra.content,'base64'))
  const rows=JSON.parse(Buffer.from(index.content,'base64'))
  for(const issue of list.reverse()){
   let v
@@ -81,17 +83,24 @@ async function run(){
 
 
    const id=hash(v.ids.join(''))
-   if(v.name==='Synthetic'||rows.some(r=>r.id===id))result='이미 등록된 외형입니다.'
+   if(v.name==='Synthetic'||rows.concat(variants).some(r=>r.id===id))result='이미 등록된 외형입니다.'
    else if(v.battleId!==id){
     result='검수 보류 · v0.3.94 이상에서 해당 외형으로 전투에 한 번 진입한 뒤 다시 등록하세요.'
     console.log('Missing matching battle confirmation')
    }
-   else if(rows.length<2500){
+   else if(rows.length+variants.length<2500){
     const data=JSON.stringify({name:v.name,items:v.items})
     const file=hash(data)
     if(!fs.existsSync('samples/'+file+'.json'))await put('samples/'+file+'.json',data)
-    rows.push({name:v.name,id,file,count:v.items.length})
+    const extended=v.items.length>8||new Set(v.items.map(x=>x.dir)).size<v.items.length
+    const entry={name:v.name,id,file,count:v.items.length}
+    if(extended){
+     variants.push(entry)
+     extra.sha=(await put('variants.json',JSON.stringify(variants),extra.sha)).content.sha
+    }else{
+    rows.push(entry)
     index.sha=(await put('catalog.json',JSON.stringify(rows),index.sha)).content.sha
+    }
     result='자동 규격 검수 통과 · 공용 자료실에 등록했습니다.'
    }
   }
