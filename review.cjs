@@ -78,6 +78,12 @@ async function run(){
  const variants3=JSON.parse(Buffer.from(third.content,'base64'))
  const variants=JSON.parse(Buffer.from(extra.content,'base64'))
  const rows=JSON.parse(Buffer.from(index.content,'base64'))
+ // Removed ids are authoritative across all catalogs and repeated relay deliveries.
+ // If the list is unavailable or invalid, do not publish from a partial index.
+ const deleted=await api('contents/removed.json')
+ const removed=JSON.parse(Buffer.from(deleted.content,'base64'))
+ assert(Array.isArray(removed)&&removed.every(row=>row&&typeof row.id==='string'&&/^[0-9a-f]{64}$/i.test(row.id)))
+ const removedIds=new Set(removed.map(row=>row.id.toLowerCase()))
  for(const issue of list.reverse()){
   let v
   try{v=check((issue.body||'').trim(),key)}catch{}
@@ -86,7 +92,8 @@ async function run(){
 
 
    const id=hash(v.ids.join(''))
-   if(v.name==='Synthetic'||rows.concat(variants,variants3).some(r=>r.id===id))result='이미 등록된 외형입니다.'
+   if(removedIds.has(id))result='등록 거절 · 관리자가 공용 목록에서 삭제한 외형은 다시 등록할 수 없습니다.'
+   else if(v.name==='Synthetic'||rows.concat(variants,variants3).some(r=>r.id===id))result='이미 등록된 외형입니다.'
    else if(v.battleId!==id){
     result='검수 보류 · v0.3.94 이상에서 해당 외형으로 전투에 한 번 진입한 뒤 다시 등록하세요.'
     console.log('Missing matching battle confirmation')
@@ -111,7 +118,7 @@ async function run(){
     result='자동 규격 검수 통과 · 공용 자료실에 등록했습니다.'
    }
   }
-  if(issue.relay){console.log(v?'Verified relay submission':'Invalid relay submission');continue}
+  if(issue.relay){console.log('Relay submission:',result);continue}
   await api('issues/'+issue.number+'/comments','POST',{body:result})
   await api('issues/'+issue.number,'PATCH',{state:'closed'})
  }
