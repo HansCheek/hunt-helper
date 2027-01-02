@@ -35,9 +35,29 @@ function check(body,key){
 }
 async function api(path,method='GET',body){
  const r=await fetch('https://api.github.com/repos/'+process.env.GITHUB_REPOSITORY+'/'+path,{method,headers:{Authorization:'Bearer '+process.env.GH_TOKEN,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined})
- if(!r.ok)throw Error('GitHub '+r.status)
+ if(!r.ok)throw Object.assign(Error('GitHub '+r.status),{status:r.status})
  return r.json()
 }
+const put=(path,data,sha)=>api('contents/'+path,'PUT',{message:'Publish approved appearance data',content:Buffer.from(data).toString('base64'),sha})
+const conflict=e=>e.status===409||e.status===422
+
+// The action's checkout can predate both a successful upload and a failed catalog write.
+// Never overwrite a sample. Reuse it only when the current repository has the exact bytes.
+async function ensureSample(file,data){
+ const path='samples/'+file+'.json'
+ async function exists(){
+  let row
+  try{row=await api('contents/'+path)}catch(e){if(e.status===404)return false;throw e}
+  assert(row.type==='file'&&row.encoding==='base64'&&typeof row.content==='string'&&
+         Buffer.from(row.content,'base64').equals(Buffer.from(data)))
+  return true
+ }
+ if(await exists())return
+ try{await put(path,data)}catch(e){
+  if(!conflict(e)||!await exists())throw e
+ }
+}
+
 async function bounded(url,limit){
  const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(10000)})
  if(!r.ok)throw Error('relay '+r.status)
@@ -49,8 +69,11 @@ async function inbox(){
  const lines=await bounded('https://ntfy.sh/hh-looks-7e38f661a48446a7a4b36dc451b7acbf/json?poll=1&since=3h',2000000)
  const requests=[]
  for(const line of lines.split('\n').filter(Boolean).slice(-100)){
-  const m=JSON.parse(line),a=m.attachment
-  if(!a||m.event!=='message'||a.name!=='appearance.hh1'||a.expires<Date.now()/1000||!int(a.size,500,128000)||!/^https:\/\/ntfy\.sh\/file\/[a-zA-Z0-9_-]{6,64}(?:\.[a-zA-Z0-9]{1,8})?$/.test(a.url))continue
+  let m
+  try{m=JSON.parse(line)}catch{continue}
+  const a=m&&m.attachment
+  if(!a||m.event!=='message'||a.name!=='appearance.hh1'||!Number.isFinite(a.expires)||a.expires<Date.now()/1000||
+     !int(a.size,500,128000)||typeof a.url!=='string'||!/^https:\/\/ntfy\.sh\/file\/[a-zA-Z0-9_-]{6,64}(?:\.[a-zA-Z0-9]{1,8})?$/.test(a.url))continue
   try{
    const body=await bounded(a.url,128000)
    if(body.length===a.size)requests.push({body,relay:true})
@@ -60,18 +83,7 @@ async function inbox(){
  return requests
 }
 
-async function run(){
- const key=c.createPrivateKey(process.env.REVIEW_KEY)
- const probe=c.publicEncrypt(key,Buffer.alloc(64,1))
- assert(c.privateDecrypt(key,probe).equals(Buffer.alloc(64,1)))
- const test=fs.readFileSync('review-test.txt','utf8').trim()
- const demo=check(test,key)
- assert(demo.name==='Synthetic'&&demo.items.length===1)
- assert.throws(()=>check(test.slice(0,-6)+'AAAAAA',key))
- console.log('PASS synthetic client roundtrip and tamper detection')
- const list=(await api('issues?state=open&per_page=100')).filter(i=>!i.pull_request&&i.title==='HuntHelper appearance v1')
- const put=(path,data,sha)=>api('contents/'+path,'PUT',{message:'Publish approved appearance data',content:Buffer.from(data).toString('base64'),sha})
- if(process.env.GITHUB_EVENT_NAME!=='issues')list.push(...await inbox())
+async function catalog(){
  const index=await api('contents/catalog.json')
  const extra=await api('contents/variants.json')
  const third=await api('contents/variants3.json')
@@ -84,44 +96,72 @@ async function run(){
  const removed=JSON.parse(Buffer.from(deleted.content,'base64'))
  assert(Array.isArray(removed)&&removed.every(row=>row&&typeof row.id==='string'&&/^[0-9a-f]{64}$/i.test(row.id)))
  const removedIds=new Set(removed.map(row=>row.id.toLowerCase()))
+ assert([rows,variants,variants3].every(Array.isArray))
+ return {removedIds,all:rows.concat(variants,variants3),base:[index,rows],extra:[extra,variants],third:[third,variants3]}
+}
+
+async function publish(v,state){
+ const id=hash(v.ids.join(''))
+ if(state.removedIds.has(id))return '등록 거절 · 관리자가 공용 목록에서 삭제한 외형은 다시 등록할 수 없습니다.'
+ if(v.name==='Synthetic'||state.all.some(r=>r.id===id))return '이미 등록된 외형입니다.'
+ if(v.battleId!==id){
+  console.log('Missing matching battle confirmation')
+  return '검수 보류 · v0.3.94 이상에서 해당 외형으로 전투에 한 번 진입한 뒤 다시 등록하세요.'
+ }
+ if(state.all.length>=2500)return '검수 보류 · 공용 목록이 가득 찼습니다.'
+ const data=JSON.stringify({name:v.name,items:v.items})
+ const file=hash(data)
+ await ensureSample(file,data)
+ const extended=v.items.length>8||new Set(v.items.map(x=>x.dir)).size<v.items.length
+ const triple=v.items.length>16||v.items.some(item=>v.items.filter(x=>x.dir===item.dir).length>2)
+ const [index,rows]=triple?state.third:extended?state.extra:state.base
+ const path=triple?'variants3.json':extended?'variants.json':'catalog.json'
+ const entry={name:v.name,id,file,count:v.items.length}
+ const updated=await put(path,JSON.stringify(rows.concat(entry)),index.sha)
+ // An unsuccessful write must not leak a rejected or uncommitted row into the next item.
+ index.sha=updated.content.sha
+ rows.push(entry)
+ state.all.push(entry)
+ return '자동 규격 검수 통과 · 공용 자료실에 등록했습니다.'
+}
+
+async function run(){
+ const key=c.createPrivateKey(process.env.REVIEW_KEY)
+ const probe=c.publicEncrypt(key,Buffer.alloc(64,1))
+ assert(c.privateDecrypt(key,probe).equals(Buffer.alloc(64,1)))
+ const test=fs.readFileSync('review-test.txt','utf8').trim()
+ const demo=check(test,key)
+ assert(demo.name==='Synthetic'&&demo.items.length===1)
+ assert.throws(()=>check(test.slice(0,-6)+'AAAAAA',key))
+ console.log('PASS synthetic client roundtrip and tamper detection')
+ const list=(await api('issues?state=open&per_page=100')).filter(i=>!i.pull_request&&i.title==='HuntHelper appearance v1')
+ if(process.env.GITHUB_EVENT_NAME!=='issues')list.push(...await inbox())
+ let state=await catalog(),failed=0
  for(const issue of list.reverse()){
   let v
   try{v=check((issue.body||'').trim(),key)}catch{}
   let result='검수 보류 · 형식, 이름, 크기 또는 방향별 중복을 확인하세요.'
   if(v){
-
-
-   const id=hash(v.ids.join(''))
-   if(removedIds.has(id))result='등록 거절 · 관리자가 공용 목록에서 삭제한 외형은 다시 등록할 수 없습니다.'
-   else if(v.name==='Synthetic'||rows.concat(variants,variants3).some(r=>r.id===id))result='이미 등록된 외형입니다.'
-   else if(v.battleId!==id){
-    result='검수 보류 · v0.3.94 이상에서 해당 외형으로 전투에 한 번 진입한 뒤 다시 등록하세요.'
-    console.log('Missing matching battle confirmation')
-   }
-   else if(rows.length+variants.length+variants3.length<2500){
-    const data=JSON.stringify({name:v.name,items:v.items})
-    const file=hash(data)
-    if(!fs.existsSync('samples/'+file+'.json'))await put('samples/'+file+'.json',data)
-    const extended=v.items.length>8||new Set(v.items.map(x=>x.dir)).size<v.items.length
-    const entry={name:v.name,id,file,count:v.items.length}
-    const triple=v.items.length>16||v.items.some(item=>v.items.filter(x=>x.dir===item.dir).length>2)
-    if(triple){
-     variants3.push(entry)
-     third.sha=(await put('variants3.json',JSON.stringify(variants3),third.sha)).content.sha
-    }else if(extended){
-     variants.push(entry)
-     extra.sha=(await put('variants.json',JSON.stringify(variants),extra.sha)).content.sha
-    }else{
-    rows.push(entry)
-    index.sha=(await put('catalog.json',JSON.stringify(rows),index.sha)).content.sha
+   try{
+    try{result=await publish(v,state)}catch(e){
+     if(!conflict(e))throw e
+     // An admin may have changed the catalog. Recheck all guards against the new state.
+     state=await catalog()
+     result=await publish(v,state)
     }
-    result='자동 규격 검수 통과 · 공용 자료실에 등록했습니다.'
+   }catch(e){
+    if(!issue.relay)throw e
+    console.warn('Relay publication deferred',e.status||e.code||'request')
+    failed++
+    continue
    }
   }
   if(issue.relay){console.log('Relay submission:',result);continue}
   await api('issues/'+issue.number+'/comments','POST',{body:result})
   await api('issues/'+issue.number,'PATCH',{state:'closed'})
  }
+ // Surface infrastructure failures only after all other requests have had their turn.
+ if(failed)throw Object.assign(Error('Relay publication incomplete'),{code:'RELAY_DEFERRED'})
 }
 module.exports=check
 if(require.main===module)run().catch(e=>{console.error('Review failed',e.status||e.code||'request');process.exitCode=1})
